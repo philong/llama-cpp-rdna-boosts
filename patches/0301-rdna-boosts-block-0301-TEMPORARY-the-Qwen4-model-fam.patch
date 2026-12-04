@@ -1,4 +1,4 @@
-From b4da6788f12b64fe73b3e1d57da61a63963b940d Mon Sep 17 00:00:00 2001
+From 80d9eef24fa7d145c3d8db8c44c7bdee687b731d Mon Sep 17 00:00:00 2001
 From: Xuan-Son Nguyen <son@huggingface.co>
 Date: Thu, 3 Dec 2026 19:18:55 +0100
 Subject: [PATCH 19/19] rdna-boosts: block 0301: TEMPORARY: the Qwen4 model

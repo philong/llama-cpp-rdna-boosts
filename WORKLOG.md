@@ -17,6 +17,43 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261204.006 (release `v18-81a22ceb7-r424`) — a strided unary reserved the HC16 BF16 copy slot and never wrote it, so qwen4exp's `hc_gate-N` GEMM read stale bytes (NaN logits, `////` on RDNA3_5)
+
+**Symptom.**  Qwen4-35B-A3B (UD-Q6_K) on gfx1150, server defaults with `-fa on`: some chat requests answer
+`////...` (`logprob` null, every logit NaN), and the poisoned state then survives into later requests through the
+context checkpoints.  Reproduces in `llama-completion --top-k 1` (`!!!!`) on any prompt whose first ubatch is
+>= the MMB floor; a 16-token ubatch is clean.  `-fa off` and `--ctx-checkpoints 0` looked like workarounds; the
+first only moves what stale bytes the slot holds.
+
+**Localisation.**  `llama-debug` is blind to it: its callback asks for every node, the scheduler splits every
+node and the HC16 marks downgrade to "copy".  A callback that asks only for a name filter keeps the GPU graph
+whole: first bad tensor `hc_gate-0` (`MUL_MAT`, q8_0 `[256 -> 8192]`, T 512, nan 86334 / inf 20170, amax 2.7e38,
+deterministic), with `hc_norm-0` clean.  Kill-switch sweep: only `GGML_CUDA_MMB=0` and `GGML_CUDA_MMB_HC16=0`
+clean it; `MMB_DOWN16`, `LLAMA_HC_GATEMIX`, `DISABLE_HC_FUSION` and `DISABLE_MMQ_ROUTED` do not.
+
+**Cause and fix (blocks `0007` + `0012`).**  The HC16 step-3 pass marks the SILU output (the activation of the
+`hc_attn_up` GEMM) BF16-copy / BF16-only; `ggml_cuda_op_unary` reserved its slot unconditionally, but SILU runs on
+the `[256]` view of the `[260]` hc down output, so it takes the strided kernel, which writes neither the copy nor
+(BF16-only) the F32 output.  `mmb_bf16_activation` then finds the slot by root/data/size and feeds stale bytes to
+the GEMM.  The reserve now sits under `ggml_is_contiguous(src0)`; the GEMM converts the F32 output itself on the
+strided path.  Only a strided unary feeding an MMB GEMM changes; every contiguous producer is byte-identical.
+
+**Measured (gfx1150, 529-token prompt, `-ub 512`).**  `hc_gate-0` nan 86334 -> 0, amax **24.6195**, identical to
+the `GGML_CUDA_MMB_HC16=0` arm; final logits nan 248320 -> 0; CLI greedy text coherent; server 529-token chat
+and the `Hello!` probe nan 0.
+
+**Set.**  Folded into the canonical chain (`0007` + `0012` amended) and re-cut with `make-patches.sh` (myers diff).
+First cut as "r422" on the r421 set (tree `c1935928b0668a7c…`), then re-based onto the published r422 as "r423"
+(tree `8186500b7eaf41c7…`, tip `43dacc316856…`).  r423 was published meanwhile too (261204.004/.005, the host PLE
+gather's advise-once in `0012`, PR #427), so this was re-based once more and takes **r424**.  The two changes are
+file-disjoint (r423 touches `src/models/models.h` + `qwen4exp.cpp`, this one only `ggml/src/ggml-cuda/unary.cu`; r423's
+`unary.cu` blobs equal r422's at every block), so each block commit is r423's with this fix's `unary.cu` blob and r423's
+author, dates and message.  Blocks `0000`-`0006` reproduce r423's commit ids; net tree diff vs r423 == the working
+fix.  Chain tree `02253231b8325b77d808fa108ece1398ed92355d`, tip `80d9eef24fa7d145c3d8db8c44c7bdee687b731d`; both
+optional artifacts re-cut onto it (cumulative tree `9e915bf83962e1ddeda39ce454a56af588d41943`).  Not yet run: the
+release gate ladder (`gate-prefill-logits.sh`, coherence + MTP gates) on gfx1201/gfx1151, `fork-refresh.sh`, tag,
+push.  Open: the server's context checkpoints carry a NaN state into later requests (even with `cache_prompt: false`).
+
 ## 261204.005 (r423 published) — tag, four assets, both CI runs green, the fork tip read back, the worker's 6/6 image tags on one digest, and PR #427 merged, answered and de-stubbed
 
 **Published `v18-81a22ceb7-r423`** (tree `86d8e75efedfdf3de8746998e7206354877bfed8`, default tip

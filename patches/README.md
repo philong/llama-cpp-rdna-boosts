@@ -618,6 +618,17 @@ moving the cache at KLD 1e-3), plus `ggml_cuda_op_l2_clip_kv`.  And `ggml-cuda.c
 carries the r415 `scale_arm` call — the site first exists in this block, so the call arrives with it (the predicate
 itself is block `0001`'s).
 
+**r424: `ggml_cuda_op_unary` takes the HC16 BF16 copy only on the contiguous path.**  The HC16 step-3 pass marks a
+unary output that an MMB dense GEMM reads as "BF16 copy" (or "BF16-only" without an eval callback), and the op
+reserved the slot for it up front -- but only the contiguous kernels write `dst16`, while the strided ones ignore
+both `dst16` and `store_f32`.  qwen4exp's hc down projection is `[260]` and its SILU runs on a `[256]` view of it,
+so on RDNA3_5 the slot stayed keyed to the SILU output holding stale bytes, and the `hc_gate-N` GEMM
+(`[256 -> 8192]`, T >= the MMB floor) read them as its activation: NaN/inf logits, `////` from the server (and,
+BF16-only, the F32 output was not written either).  The reserve is now inside an `ggml_is_contiguous(src0)` test;
+a strided unary writes F32 only and the GEMM converts it itself.  The wrapper lines are this block's, the two
+`reserve_auto` lines and the closing brace are block `0012`'s.  Measured on gfx1150 (Qwen4-35B-A3B UD-Q6_K, 529
+prompt tokens, `-ub 512`): `hc_gate-0` nan 86334 -> 0, amax 24.6195 == the `GGML_CUDA_MMB_HC16=0` arm.
+
 | lines | file | what it is |
 |---:|---|---|
 | 941 | `ggml/src/ggml-cuda/mmvq.cu` | the k-split mat-vec body and its row/block parameters |

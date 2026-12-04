@@ -132619,7 +132619,7 @@ index 000000000..1cd38146d
 +void ggml_cuda_mul_mat_tq_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mm, int n, ggml_tensor * glu,
 +                              ggml_tensor * add);
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index b3b6aa48d..ca6ccfb03 100644
+index b3b6aa48d..839467d34 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
 @@ -1,5 +1,15 @@
@@ -132669,20 +132669,27 @@ index b3b6aa48d..ca6ccfb03 100644
  }
  
  template <float (*op)(float), typename T>
-@@ -173,13 +187,24 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -173,13 +187,31 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
      GGML_ASSERT(src0->type == dst->type);
  
 +    // HC16: if this unary output is an MMB GEMM activation, also emit the BF16 copy the GEMM will
 +    // read (RNE-rounded exactly as mmb_cvt_f32_bf16), so it skips its own conversion pass.  The F32
 +    // output is still written, so every other consumer is unaffected (bit-identical).
++    // Only the contiguous kernels can emit the copy.  The strided kernels (e.g. SILU over a narrowing
++    // view such as qwen4exp's hc down [260] -> [256] split) write F32 only, so do not reserve a slot
++    // there: a reserved-but-unwritten slot is still keyed to dst and the GEMM would read stale bytes
++    // as its activation (NaN/inf in hc_gate-N), and a BF16-only mark would also drop the F32 store.
++    // Without a slot the GEMM finds no copy and converts the F32 output itself.
 +    uint16_t * dst16 = nullptr;
 +    bool store_f32 = true;
-+    if (ggml_cuda_mmb_is_bf16_only(dst)) {
-+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, dst, (size_t) ggml_nelements(dst));
-+        store_f32 = false;
-+    } else if (ggml_cuda_mmb_wants_bf16_copy(dst)) {
-+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, dst, (size_t) ggml_nelements(dst));
++    if (ggml_is_contiguous(src0)) {
++        if (ggml_cuda_mmb_is_bf16_only(dst)) {
++            dst16 = ggml_cuda_mmb_reserve_auto(ctx, dst, (size_t) ggml_nelements(dst));
++            store_f32 = false;
++        } else if (ggml_cuda_mmb_wants_bf16_copy(dst)) {
++            dst16 = ggml_cuda_mmb_reserve_auto(ctx, dst, (size_t) ggml_nelements(dst));
++        }
 +    }
      if (ggml_is_contiguous(src0)) {
          if (src0->type == GGML_TYPE_F16) {
@@ -132697,7 +132704,7 @@ index b3b6aa48d..ca6ccfb03 100644
          }
      } else {
          if (src0->type == GGML_TYPE_F16) {
-@@ -238,6 +263,50 @@ void ggml_cuda_op_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -238,6 +270,50 @@ void ggml_cuda_op_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_relu>(ctx, dst);
  }
  
@@ -132748,7 +132755,7 @@ index b3b6aa48d..ca6ccfb03 100644
  void ggml_cuda_op_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_sigmoid>(ctx, dst);
  }
-@@ -298,13 +367,50 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -298,13 +374,50 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_expm1>(ctx, dst);
  }
  
@@ -132800,7 +132807,7 @@ index b3b6aa48d..ca6ccfb03 100644
      ggml_cuda_pdl_lc();
      const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
  
-@@ -317,14 +423,210 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst,
+@@ -317,14 +430,210 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst,
      const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
  
      ggml_cuda_pdl_sync();
@@ -133014,7 +133021,7 @@ index b3b6aa48d..ca6ccfb03 100644
  }
  
  template <float (*op)(float)>
-@@ -386,6 +688,41 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -386,6 +695,41 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
              src1_p += swapped ? 0 : nc;
          }
  
@@ -133056,7 +133063,7 @@ index b3b6aa48d..ca6ccfb03 100644
          unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
      }
  }
-@@ -705,7 +1042,7 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+@@ -705,7 +1049,7 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
  /* fused unary + mul */
  
  template <float (*op)(float)>
@@ -133065,7 +133072,7 @@ index b3b6aa48d..ca6ccfb03 100644
      // unary_node: UNARY op applied to unary_node->src[0]
      // mul_node:   MUL(a, b) where one of a/b is unary_node
      // Output goes to mul_node->data
-@@ -733,28 +1070,39 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
+@@ -733,28 +1077,39 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
      if (unary_src->type == GGML_TYPE_F16) {
          unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,
                               (half *) mul_node->data, k, nc,
@@ -133111,7 +133118,7 @@ index b3b6aa48d..ca6ccfb03 100644
              break;
          default:
              GGML_ABORT("Unsupported unary op for fused unary+mul");
-@@ -778,3 +1126,107 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
+@@ -778,3 +1133,107 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
          unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
      }
  }

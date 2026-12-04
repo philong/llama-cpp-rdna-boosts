@@ -1,4 +1,4 @@
-From 0e9bbae6212af8824aa32a607dcbd8f0babcb633 Mon Sep 17 00:00:00 2001
+From 1d42a38d9f1386f27afedfd43330ac42d89a6b02 Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 16:50:09 -0600
 Subject: [PATCH] rdna-boosts: block 0100: two-lane prefill for a draft-mtp
