@@ -1,4 +1,4 @@
-From 1c3c00435b6463008eedacc2ef7aec0e39f7a93a Mon Sep 17 00:00:00 2001
+From 2846a0e5b0fe6b2c9ea9874887f710c3d5c410b8 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/19] rdna-boosts: block 0007: the small kernels: norm,
@@ -93,7 +93,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-cuda/top-k.cu                   |  38 +
  ggml/src/ggml-cuda/topk-moe.cu                |   3 +
  ggml/src/ggml-cuda/topk-moe.cuh               |   1 +
- ggml/src/ggml-cuda/unary.cu                   | 447 ++++++++
+ ggml/src/ggml-cuda/unary.cu                   | 453 ++++++++
  ggml/src/ggml-cuda/unary.cuh                  |  15 +
  ggml/src/ggml-cuda/wddm-mem.cu                |   3 +
  ggml/src/ggml-hip/CMakeLists.txt              |   3 +
@@ -112,7 +112,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  tests/test-mtp-draft-vocab.cpp                |   1 +
  tests/test-recurrent-state-depth.cpp          | 363 +++++++
  tools/server/server-slot-sched.cpp            |   2 +
- 107 files changed, 7415 insertions(+), 10 deletions(-)
+ 107 files changed, 7421 insertions(+), 10 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
 
 diff --git a/common/common.cpp b/common/common.cpp
@@ -9476,7 +9476,7 @@ index 7796623fa..029be83d1 100644
                                    ggml_tensor *                   weights,
                                    ggml_tensor *                   ids,
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index e058da998..11d99a34f 100644
+index e058da998..1c7e2d7b0 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
 @@ -1,5 +1,15 @@
@@ -9522,18 +9522,24 @@ index e058da998..11d99a34f 100644
  }
  
  template <float (*op)(float), typename T>
-@@ -169,10 +187,21 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -169,10 +187,27 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
      GGML_ASSERT(src0->type == dst->type);
  
 +    // HC16: if this unary output is an MMB GEMM activation, also emit the BF16 copy the GEMM will
 +    // read (RNE-rounded exactly as mmb_cvt_f32_bf16), so it skips its own conversion pass.  The F32
 +    // output is still written, so every other consumer is unaffected (bit-identical).
++    // Only the contiguous kernels can emit the copy.  The strided kernels (e.g. SILU over a narrowing
++    // view such as qwen4exp's hc down [260] -> [256] split) write F32 only, so do not reserve a slot
++    // there: a reserved-but-unwritten slot is still keyed to dst and the GEMM would read stale bytes
++    // as its activation (NaN/inf in hc_gate-N), and a BF16-only mark would also drop the F32 store.
++    // Without a slot the GEMM finds no copy and converts the F32 output itself.
 +    uint16_t * dst16 = nullptr;
 +    bool store_f32 = true;
-+    if (ggml_cuda_mmb_is_bf16_only(dst)) {
-+        store_f32 = false;
-+    } else if (ggml_cuda_mmb_wants_bf16_copy(dst)) {
++    if (ggml_is_contiguous(src0)) {
++        if (ggml_cuda_mmb_is_bf16_only(dst)) {
++            store_f32 = false;
++        } else if (ggml_cuda_mmb_wants_bf16_copy(dst)) {
      if (ggml_is_contiguous(src0)) {
          if (src0->type == GGML_TYPE_F16) {
 +            unary_cuda<op>((const half *)src0_d, (half *)dst_d, ggml_nelements(src0), stream, dst16, store_f32);
@@ -9544,7 +9550,7 @@ index e058da998..11d99a34f 100644
          }
      } else {
          if (src0->type == GGML_TYPE_F16) {
-@@ -231,6 +260,50 @@ void ggml_cuda_op_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -231,6 +266,50 @@ void ggml_cuda_op_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_relu>(ctx, dst);
  }
  
@@ -9595,7 +9601,7 @@ index e058da998..11d99a34f 100644
  void ggml_cuda_op_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_sigmoid>(ctx, dst);
  }
-@@ -291,6 +364,43 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -291,6 +370,43 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_expm1>(ctx, dst);
  }
  
@@ -9639,7 +9645,7 @@ index e058da998..11d99a34f 100644
  void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_softplus>(ctx, dst);
  }
-@@ -310,11 +420,205 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst,
+@@ -310,11 +426,205 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst,
      const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
  
      ggml_cuda_pdl_sync();
@@ -9650,13 +9656,13 @@ index e058da998..11d99a34f 100644
 +    if (dst16 != nullptr) {
 +        dst16[i] = unary_f2bf(v);
 +    }
- }
- 
++}
++
 +// Same as unary_gated_op_kernel but writes the Q8_1 quantized product into the
 +// per-graph quantize arena instead of the F32 output. Each warp covers 32
 +// consecutive flat elements (one Q8_1 block), matching quantize_row_q8_1_cuda
 +// bit-for-bit; k must be a multiple of QK8_1 so the last block is complete.
- template <float (*op)(float), typename T>
++template <float (*op)(float), typename T>
 +static __global__ void unary_gated_q8_1_op_kernel(const T * x, const T * g, block_q8_1 * y,
 +        const int64_t k, const int64_t n, const int64_t o0, const int64_t o1,
 +        const int64_t row_len, T * dst_f32) {
@@ -9835,9 +9841,9 @@ index e058da998..11d99a34f 100644
 +        case GGML_UNARY_OP_SOFTPLUS:  ggml_cuda_op_unary_mul_q8_1_impl<op_softplus>(ctx, unary_node, mul_node, mm, unary_view, norm); break;
 +        default: GGML_ABORT("unsupported unary op");
 +    }
-+}
-+
-+template <float (*op)(float), typename T>
+ }
+ 
+ template <float (*op)(float), typename T>
 +static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream, uint16_t * dst16 = nullptr, bool store_f32 = true) {
      const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
      const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
@@ -9845,7 +9851,7 @@ index e058da998..11d99a34f 100644
  }
  
  template <float (*op)(float)>
-@@ -374,6 +678,35 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -374,6 +684,35 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
          if (!src1) {
              src0_p += swapped ? nc : 0;
              src1_p += swapped ? 0 : nc;
@@ -9881,7 +9887,7 @@ index e058da998..11d99a34f 100644
          }
  
          unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
-@@ -695,6 +1028,7 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+@@ -695,6 +1034,7 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
  /* fused unary + mul */
  
  template <float (*op)(float)>
@@ -9889,7 +9895,7 @@ index e058da998..11d99a34f 100644
      // unary_node: UNARY op applied to unary_node->src[0]
      // mul_node:   MUL(a, b) where one of a/b is unary_node
      // Output goes to mul_node->data
-@@ -722,22 +1056,36 @@ template <float (*op)(float)>
+@@ -722,22 +1062,36 @@ template <float (*op)(float)>
      if (unary_src->type == GGML_TYPE_F16) {
          unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,
                               (half *) mul_node->data, k, nc,
@@ -9926,7 +9932,7 @@ index e058da998..11d99a34f 100644
              break;
          default:
              GGML_ABORT("Unsupported unary op for fused unary+mul");
-@@ -761,3 +1109,102 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
+@@ -761,3 +1115,102 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
          unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
      }
  }
